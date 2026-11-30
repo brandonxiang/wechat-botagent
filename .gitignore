@@ -1,4 +1,6 @@
 /bin/
+/node_modules/
+/coverage/
 /config.json
 /.wechat-botagent/
 .env*
