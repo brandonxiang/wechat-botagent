@@ -8,7 +8,18 @@ import { hasErrorCode, isRecord } from './validation.js';
 /** @import { Account } from './ilink.js' */
 /** @typedef {{ session: string, workspace?: string, name?: string }} Thread */
 /** @typedef {Thread & { cursor: string, recent: string[], threads?: Thread[] }} BotState */
+/** @typedef {'pi' | 'claude' | 'codex'} Receiver */
 /** @typedef {{ workspace: string, command: string, model?: string, readTools?: boolean }} PiConfig */
+/** @typedef {PiConfig & { receiver: Receiver }} ReceiverConfig */
+
+export const receiverLabels = { pi: 'Pi', claude: 'Claude Code', codex: 'Codex' };
+
+/** @param {unknown} value @returns {Receiver} */
+export function receiverName(value) {
+  if (value === undefined) return 'pi';
+  if (value !== 'pi' && value !== 'claude' && value !== 'codex') throw new Error('receiver 必须是 pi、claude 或 codex');
+  return value;
+}
 
 /** @param {string} root */
 export const configPath = root => join(root, 'config.json');
@@ -86,15 +97,21 @@ export async function save(path, data) {
   }
 }
 
-/** @param {Record<string, unknown>} cfg @returns {Promise<PiConfig>} */
-export async function validatePiConfig(cfg) {
-  const { workspace, model, read_tools: readTools, pi_command: command } = cfg;
+/** @param {Record<string, unknown>} cfg @returns {Promise<ReceiverConfig>} */
+export async function validateReceiverConfig(cfg) {
+  const receiver = receiverName(cfg.receiver);
+  const { workspace, read_tools: readTools } = cfg;
+  const modelKey = receiver === 'pi' ? 'model' : `${receiver}_model`;
+  const model = cfg[modelKey];
+  const command = cfg[`${receiver}_command`] ?? receiver;
   if (typeof workspace !== 'string' || !isAbsolute(workspace)) throw new Error('workspace 必须为绝对路径');
   if (!(await stat(workspace).catch(() => null))?.isDirectory()) throw new Error('workspace 不是可用目录');
-  if (model != null && typeof model !== 'string') throw new Error('model 必须为字符串');
+  if (model != null && typeof model !== 'string') throw new Error(`${modelKey} 必须为字符串`);
   if (readTools != null && typeof readTools !== 'boolean') throw new Error('read_tools 必须为布尔值');
-  if (typeof command !== 'string' || !command) throw new Error('pi_command 不能为空');
-  return { workspace, model: model ?? undefined, readTools: readTools ?? undefined, command: await findCommand(command) };
+  if (typeof command !== 'string' || !command) throw new Error(`${receiver}_command 不能为空`);
+  const executable = await findCommand(command);
+  if (!executable) throw new Error(`找不到 ${receiverLabels[receiver]} CLI，请安装 CLI 或配置 ${receiver}_command`);
+  return { receiver, workspace, model: model ?? undefined, readTools: receiver === 'pi' && readTools === true, command: executable };
 }
 
 /** @param {string} command */
@@ -111,7 +128,27 @@ async function findCommand(command) {
       // Try the next PATH entry.
     }
   }
-  throw new Error('找不到 Pi CLI，请安装 Pi 或配置 pi_command');
+}
+
+/** @param {string} path @param {Receiver} receiver */
+export async function loadReceiverState(path, receiver) {
+  const raw = await loadIfPresent(path) ?? {};
+  const receivers = raw.receivers ?? {};
+  if (!isRecord(receivers)) throw new Error('本地后端状态无效');
+  const selected = receiver === 'pi' ? raw : receivers[receiver] ?? {};
+  if (!isRecord(selected)) throw new Error('本地后端会话无效');
+  const state = validateState({ ...selected, cursor: raw.cursor, recent: raw.recent });
+  return {
+    state,
+    /** @param {BotState} next */
+    saveState(next) {
+      // Transport deduplication is account-wide; only session history is receiver-specific.
+      const { cursor, recent, ...history } = next;
+      return save(path, receiver === 'pi'
+        ? { ...history, cursor, recent, receivers }
+        : { ...raw, cursor, recent, receivers: { ...receivers, [receiver]: history } });
+    },
+  };
 }
 
 /** @param {Record<string, unknown>} state @returns {BotState} */
@@ -134,7 +171,7 @@ export function validateState(state) {
 }
 
 /** @param {unknown} value @returns {value is string} */
-function isSessionID(value) {
+export function isSessionID(value) {
   return typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);
 }
 

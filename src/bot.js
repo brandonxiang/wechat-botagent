@@ -11,6 +11,7 @@ import { errorMessage } from './validation.js';
 /**
  * @typedef {object} BotOptions
  * @property {string} ownerID
+ * @property {string} [agentName]
  * @property {string} [model]
  * @property {Pick<ILinkClient, 'poll' | 'reply'>} transport
  * @property {Pick<Pi, 'run'>} agent
@@ -78,8 +79,9 @@ function renameThread(state, name) {
 
 export class Bot {
   /** @param {BotOptions} options */
-  constructor({ ownerID, model, transport, agent, projects = async () => [], save, log = console.error }) {
+  constructor({ ownerID, agentName = 'Pi', model, transport, agent, projects = async () => [], save, log = console.error }) {
     this.ownerID = ownerID;
+    this.agentName = agentName;
     this.model = model;
     this.transport = transport;
     this.agent = agent;
@@ -199,10 +201,10 @@ export class Bot {
   async answer(state, text, signal) {
     if (Buffer.byteLength(text) > 32 * 1024) return '消息太长，请分段发送。';
     const [command, target, ...extra] = text.trim().split(/\s+/u);
-    if (text === '/help') return '/status 查看状态\n/project-list 查看已登记项目\n/new [项目名、编号或 --default] 开始新会话\n/thread [编号] 查看或切换会话\n/thread rename <名称> 重命名当前会话\n/help 查看命令\n其他文本交给本机 Pi。';
+    if (text === '/help') return `/status 查看状态\n/project-list 查看已登记项目\n/new [项目名、编号或 --default] 开始新会话\n/thread [编号] 查看或切换会话\n/thread rename <名称> 重命名当前会话\n/help 查看命令\n其他文本交给本机 ${this.agentName}。`;
     if (text === '/status') {
       const current = listThreads(state).findIndex(thread => thread.session === state.session) + 1;
-      return `微信已连接\nAgent：Pi\n模型：${this.model || 'Pi 默认模型'}${current ? `\nThread：${current}` : ''}`;
+      return `微信已连接\nAgent：${this.agentName}\n模型：${this.model || `${this.agentName} 默认模型`}${current ? `\nThread：${current}` : ''}`;
     }
     if (command === '/thread') {
       if (target === 'rename') return renameThread(state, text.trim().replace(/^\/thread\s+rename/u, '').trim());
@@ -212,7 +214,7 @@ export class Bot {
     if (command === '/new' && extra.length) return '用法：/new [项目名、编号或 --default]';
     if (command === '/new' && target === '--default') {
       const id = createThread(state);
-      return `已在默认工作区开启新的 Pi 会话（Thread ${id}）。`;
+      return `已在默认工作区开启新的 ${this.agentName} 会话（Thread ${id}）。`;
     }
     const needsProjects = command === '/project-list' || (command === '/new' && target) || state.workspace;
     /** @type {Project[]} */
@@ -236,21 +238,21 @@ export class Bot {
       const project = /^\d+$/u.test(target) ? projects[Number(target) - 1] : projects.find(p => p.name === target);
       if (!project) return '未找到该项目，请发送 /project-list 查看可选项目。';
       const id = createThread(state, project.path);
-      return `已在项目「${project.name}」开启新的 Pi 会话（Thread ${id}）。`;
+      return `已在项目「${project.name}」开启新的 ${this.agentName} 会话（Thread ${id}）。`;
     }
     if (state.workspace && !projects.some(p => p.path === state.workspace)) {
       return '当前项目已不在列表中。请用 /new 选择其他项目，或发送 /new --default。';
     }
     if (command === '/new') {
       const id = createThread(state, state.workspace);
-      return `已切换到新的 Pi 会话（Thread ${id}）。`;
+      return `已切换到新的 ${this.agentName} 会话（Thread ${id}）。`;
     }
     try {
       return await this.agent.run(state.session, text, signal, state.workspace);
     } catch (err) {
       signal.throwIfAborted();
-      this.log(`Pi 执行失败：${errorMessage(err)}`);
-      return 'Pi 暂时无法回复，请在本机检查模型和运行日志。';
+      this.log(`${this.agentName} 执行失败：${errorMessage(err)}`);
+      return `${this.agentName} 暂时无法回复，请在本机检查模型和运行日志。`;
     }
   }
 }

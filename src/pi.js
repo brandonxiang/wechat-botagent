@@ -1,9 +1,8 @@
 import { spawn } from 'node:child_process';
+import { systemPrompt } from './agent-prompt.js';
 import { isRecord } from './validation.js';
 
 /** @import { PiConfig } from './local.js' */
-
-const systemPrompt = '你是通过微信私聊提供服务的本机助手。只处理用户明确提出的任务，不主动发送消息、发布、部署、删除重要数据或更改权限。不要披露凭据或其他敏感信息。使用适合微信阅读的简短纯文本回复。';
 const maxEventLength = 8 * 1024 * 1024;
 
 /** @param {unknown} detail */

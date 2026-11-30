@@ -1,7 +1,7 @@
 {
   "name": "wechat-botagent",
   "version": "0.2.0",
-  "description": "Bridge personal WeChat iLink private chats to a local Pi CLI",
+  "description": "Bridge personal WeChat iLink private chats to local Pi, Claude Code, or Codex",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/brandonxiang/wechat-botagent.git"
