@@ -1,7 +1,22 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { messageKey, messageText, SessionExpired } from './ilink.js';
+import { errorMessage } from './validation.js';
 
+/** @import { ILinkClient, Updates } from './ilink.js' */
+/** @import { BotState } from './local.js' */
+/** @import { Pi } from './pi.js' */
+/**
+ * @typedef {object} BotOptions
+ * @property {string} ownerID
+ * @property {string} [model]
+ * @property {Pick<ILinkClient, 'poll' | 'reply'>} transport
+ * @property {Pick<Pi, 'run'>} agent
+ * @property {(state: BotState) => Promise<void>} save
+ * @property {(message: string) => void} [log]
+ */
+
+/** @param {string} text */
 export function splitText(text) {
   const limit = 1500, maxParts = 12;
   const chars = Array.from(text);
@@ -25,10 +40,17 @@ export function splitText(text) {
 }
 
 export class Bot {
+  /** @param {BotOptions} options */
   constructor({ ownerID, model, transport, agent, save, log = console.error }) {
-    Object.assign(this, { ownerID, model, transport, agent, save, log });
+    this.ownerID = ownerID;
+    this.model = model;
+    this.transport = transport;
+    this.agent = agent;
+    this.save = save;
+    this.log = log;
   }
 
+  /** @param {BotState} state @param {AbortSignal} signal */
   async run(state, signal) {
     signal.throwIfAborted();
     if (!state.session) {
@@ -44,16 +66,17 @@ export class Bot {
       } catch (err) {
         signal.throwIfAborted();
         if (err instanceof SessionExpired) throw err;
-        if (err.name !== 'TimeoutError') {
-          this.log(`微信收件失败，${backoff / 1000} 秒后继续：${err.message}`);
+        if (!(err instanceof Error) || err.name !== 'TimeoutError') {
+          this.log(`微信收件失败，${backoff / 1000} 秒后继续：${errorMessage(err)}`);
           await sleep(backoff, undefined, { signal });
           backoff = Math.min(backoff * 2, 30_000);
           continue;
         }
       }
       backoff = 1000;
-      if (Number.isSafeInteger(updates?.longpolling_timeout_ms) && updates.longpolling_timeout_ms > 0) {
-        timeout = Math.min(Math.max(updates.longpolling_timeout_ms, 1000), 65_000) + 5000;
+      const nextTimeout = updates?.longpolling_timeout_ms;
+      if (nextTimeout !== undefined && Number.isSafeInteger(nextTimeout) && nextTimeout > 0) {
+        timeout = Math.min(Math.max(nextTimeout, 1000), 65_000) + 5000;
       }
       if (updates) await this.handle(state, updates, signal);
       if (!updates?.msgs?.length && Date.now() - start < 500) await sleep(500, undefined, { signal });
@@ -61,6 +84,7 @@ export class Bot {
     signal.throwIfAborted();
   }
 
+  /** @param {BotState} state @param {Updates} updates @param {AbortSignal} signal */
   async handle(state, updates, signal) {
     for (const msg of updates.msgs ?? []) {
       signal.throwIfAborted();
@@ -80,7 +104,7 @@ export class Bot {
         } catch (err) {
           signal.throwIfAborted();
           if (err instanceof SessionExpired) throw err;
-          this.log(`微信回复失败，跳过剩余分段以避免重复发送：${err.message}`);
+          this.log(`微信回复失败，跳过剩余分段以避免重复发送：${errorMessage(err)}`);
           break;
         }
       }
@@ -94,6 +118,7 @@ export class Bot {
     }
   }
 
+  /** @param {BotState} state @param {string} text @param {AbortSignal} signal */
   async answer(state, text, signal) {
     switch (text) {
       case '/help': return '/status 查看状态\n/new 开始新会话\n/help 查看命令\n其他文本交给本机 Pi。';
@@ -107,7 +132,7 @@ export class Bot {
           return await this.agent.run(state.session, text, signal);
         } catch (err) {
           signal.throwIfAborted();
-          this.log(`Pi 执行失败：${err.message}`);
+          this.log(`Pi 执行失败：${errorMessage(err)}`);
           return 'Pi 暂时无法回复，请在本机检查模型和运行日志。';
         }
     }

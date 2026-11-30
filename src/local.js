@@ -2,18 +2,26 @@ import { constants } from 'node:fs';
 import { access, lstat, mkdir, open, rename, stat, unlink } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
-import { validateAccount } from './ilink.js';
 import lockfile from 'proper-lockfile';
+import { hasErrorCode, isRecord } from './validation.js';
 
+/** @import { Account } from './ilink.js' */
+/** @typedef {{ cursor: string, session: string, recent: string[] }} BotState */
+/** @typedef {{ workspace: string, command: string, model?: string, readTools?: boolean }} PiConfig */
+
+/** @param {string} root */
 export const configPath = root => join(root, 'config.json');
+/** @param {string} root @param {Account} account */
 export const accountDir = (root, account) => join(root, 'accounts', createHash('sha256').update(`${account.bot_id}\0${account.owner_id}`).digest('hex'));
 
+/** @param {string} path */
 export async function privateDir(path) {
   await mkdir(path, { recursive: true, mode: 0o700 });
   const info = await lstat(path);
   if (!info.isDirectory() || (info.mode & 0o077) !== 0) throw new Error(`需要非符号链接的私有目录：${path}`);
 }
 
+/** @param {string} root @param {AbortController} controller */
 export async function lock(root, controller) {
   await privateDir(root);
   try {
@@ -24,11 +32,12 @@ export async function lock(root, controller) {
       onCompromised: () => controller.abort(new Error('本机运行锁已失效，请重新启动')),
     });
   } catch (err) {
-    if (err.code === 'ELOCKED') throw new Error('已有 wechat-botagent init/run 在使用此配置目录；上次异常退出后请稍等再试');
+    if (hasErrorCode(err, 'ELOCKED')) throw new Error('已有 wechat-botagent init/run 在使用此配置目录；上次异常退出后请稍等再试');
     throw err;
   }
 }
 
+/** @param {string} path */
 export async function load(path) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
@@ -37,8 +46,9 @@ export async function load(path) {
       throw new Error(`不是可用的私有文件：${path}`);
     }
     try {
+      /** @type {unknown} */
       const data = JSON.parse(await file.readFile({ encoding: 'utf8' }));
-      if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('expected object');
+      if (!isRecord(data)) throw new Error('expected object');
       return data;
     } catch {
       throw new Error(`JSON 无效：${path}`);
@@ -48,15 +58,17 @@ export async function load(path) {
   }
 }
 
+/** @param {string} path */
 export async function loadIfPresent(path) {
   try {
     return await load(path);
   } catch (err) {
-    if (err.code !== 'ENOENT') throw err;
+    if (!hasErrorCode(err, 'ENOENT')) throw err;
     return undefined;
   }
 }
 
+/** @param {string} path @param {object} data */
 export async function save(path, data) {
   const tmp = join(dirname(path), `.state-${randomUUID()}`);
   const file = await open(tmp, 'wx', 0o600);
@@ -73,16 +85,18 @@ export async function save(path, data) {
   }
 }
 
-export async function validateConfig(cfg, { requireAccount = true } = {}) {
-  if (requireAccount) validateAccount(cfg.account);
-  if (typeof cfg.workspace !== 'string' || !isAbsolute(cfg.workspace)) throw new Error('workspace 必须为绝对路径');
-  if (!(await stat(cfg.workspace).catch(() => null))?.isDirectory()) throw new Error('workspace 不是可用目录');
-  if (cfg.model != null && typeof cfg.model !== 'string') throw new Error('model 必须为字符串');
-  if (cfg.read_tools != null && typeof cfg.read_tools !== 'boolean') throw new Error('read_tools 必须为布尔值');
-  if (typeof cfg.pi_command !== 'string' || !cfg.pi_command) throw new Error('pi_command 不能为空');
-  return findCommand(cfg.pi_command);
+/** @param {Record<string, unknown>} cfg @returns {Promise<PiConfig>} */
+export async function validatePiConfig(cfg) {
+  const { workspace, model, read_tools: readTools, pi_command: command } = cfg;
+  if (typeof workspace !== 'string' || !isAbsolute(workspace)) throw new Error('workspace 必须为绝对路径');
+  if (!(await stat(workspace).catch(() => null))?.isDirectory()) throw new Error('workspace 不是可用目录');
+  if (model != null && typeof model !== 'string') throw new Error('model 必须为字符串');
+  if (readTools != null && typeof readTools !== 'boolean') throw new Error('read_tools 必须为布尔值');
+  if (typeof command !== 'string' || !command) throw new Error('pi_command 不能为空');
+  return { workspace, model: model ?? undefined, readTools: readTools ?? undefined, command: await findCommand(command) };
 }
 
+/** @param {string} command */
 async function findCommand(command) {
   const candidates = command.includes(sep)
     ? [resolve(command)]
@@ -99,13 +113,20 @@ async function findCommand(command) {
   throw new Error('找不到 Pi CLI，请安装 Pi 或配置 pi_command');
 }
 
+/** @param {Record<string, unknown>} state @returns {BotState} */
 export function validateState(state) {
-  if (state.session && (typeof state.session !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(state.session))) {
+  const { session, cursor, recent } = state;
+  if (session != null && (typeof session !== 'string' || (session && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(session)))) {
     throw new Error('本机会话 ID 无效');
   }
-  if (state.cursor != null && typeof state.cursor !== 'string') throw new Error('本地轮询游标无效');
-  if (state.recent != null && (!Array.isArray(state.recent) || !state.recent.every(key => typeof key === 'string' && /^[0-9a-f]{64}$/.test(key)))) {
+  if (cursor != null && typeof cursor !== 'string') throw new Error('本地轮询游标无效');
+  if (recent != null && (!Array.isArray(recent) || !recent.every(isMessageDigest))) {
     throw new Error('本地消息去重状态无效');
   }
-  return { cursor: state.cursor || '', session: state.session || '', recent: state.recent?.slice(-256) ?? [] };
+  return { cursor: cursor ?? '', session: session ?? '', recent: recent?.slice(-256) ?? [] };
+}
+
+/** @param {unknown} value @returns {value is string} */
+function isMessageDigest(value) {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 }

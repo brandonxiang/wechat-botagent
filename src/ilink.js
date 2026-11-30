@@ -1,5 +1,12 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { isRecord } from './validation.js';
+
+/** @typedef {{ token: string, bot_id: string, owner_id: string, base_url: string }} Account */
+/** @typedef {Record<string, unknown>} WeChatMessage */
+/** @typedef {{ msgs?: WeChatMessage[], get_updates_buf?: string, longpolling_timeout_ms?: number }} Updates */
+/** @typedef {{ body?: object, query?: Record<string, string>, signal?: AbortSignal, timeout?: number, fetchImpl: typeof fetch }} RequestOptions */
+/** @typedef {{ display: (content: string) => void | Promise<void>, verify: (signal?: AbortSignal) => string | Promise<string>, signal?: AbortSignal, fetchImpl?: typeof fetch }} LoginOptions */
 
 const defaultURL = 'https://ilinkai.weixin.qq.com';
 const protocol = { channel_version: '2.4.10', bot_agent: 'wechat-botagent/0.2.0' };
@@ -9,6 +16,7 @@ export class SessionExpired extends Error {
   constructor() { super('微信登录已失效，请重新运行 init'); }
 }
 
+/** @param {unknown} raw */
 export function validateURL(raw) {
   // Reject credentials, non-default ports, query strings and paths before normalization.
   if (typeof raw !== 'string' || !/^https:\/\/(?:[a-z0-9-]+\.)*weixin\.qq\.com\/?$/i.test(raw)) {
@@ -17,14 +25,16 @@ export function validateURL(raw) {
   return new URL(raw).origin;
 }
 
+/** @param {unknown} a @returns {asserts a is Account} */
 export function validateAccount(a) {
-  if (!a || typeof a.token !== 'string' || !a.token.trim() || /[\r\n]/.test(a.token) ||
+  if (!isRecord(a) || typeof a.token !== 'string' || !a.token.trim() || /[\r\n]/.test(a.token) ||
       typeof a.bot_id !== 'string' || !a.bot_id || typeof a.owner_id !== 'string' || !a.owner_id || a.bot_id === a.owner_id) {
     throw new Error('微信凭据或扫码账号 ID 缺失或无效');
   }
   validateURL(a.base_url);
 }
 
+/** @param {Record<string, unknown>} body */
 function checkResult(body) {
   const { ret = 0, errcode = 0 } = body;
   if (ret === -14 || errcode === -14) throw new SessionExpired();
@@ -33,6 +43,7 @@ function checkResult(body) {
   return body;
 }
 
+/** @param {Response} response */
 async function readJSON(response) {
   let bytes = 0;
   const chunks = [];
@@ -42,17 +53,27 @@ async function readJSON(response) {
     if (bytes > maxResponseBytes) throw new Error('response too large');
     chunks.push(chunk);
   }
-  const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'), (key, value, context) =>
-    key === 'message_id' && typeof value === 'number' ? context.source : value);
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('invalid response');
+  /** @type {unknown} */
+  // Node 22 supplies the original JSON token to the reviver for primitive values.
+  const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'), (
+    /** @type {string} */ key, /** @type {unknown} */ value, /** @type {{ source: string } | undefined} */ context = undefined,
+  ) => key === 'message_id' && typeof value === 'number' && context ? context.source : value);
+  if (!isRecord(parsed)) throw new Error('invalid response');
   return parsed;
 }
 
+/**
+ * @param {string} base
+ * @param {string} token
+ * @param {string} endpoint
+ * @param {RequestOptions} options
+ */
 async function call(base, token, endpoint, { body, query, signal, timeout = 15_000, fetchImpl }) {
   const deadline = AbortSignal.timeout(timeout);
   const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
   const url = new URL(`/ilink/bot/${endpoint}`, base);
-  if (query) url.search = new URLSearchParams(query);
+  if (query) url.search = new URLSearchParams(query).toString();
+  /** @type {Record<string, string>} */
   const headers = { 'iLink-App-Id': 'bot', 'iLink-App-ClientVersion': String(2 << 16 | 4 << 8 | 10) };
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
@@ -91,6 +112,7 @@ export class ILinkClient {
   #base;
   #fetch;
 
+  /** @param {Account} account */
   constructor(account, fetchImpl = fetch) {
     validateAccount(account);
     this.#base = validateURL(account.base_url);
@@ -98,6 +120,7 @@ export class ILinkClient {
     this.#fetch = fetchImpl;
   }
 
+  /** @param {string} cursor @param {number} timeout @param {AbortSignal} [signal] @returns {Promise<Updates>} */
   async poll(cursor, timeout, signal) {
     const updates = await call(this.#base, this.#token, 'getupdates', {
       body: { get_updates_buf: cursor, base_info: protocol }, timeout, signal, fetchImpl: this.#fetch,
@@ -106,11 +129,18 @@ export class ILinkClient {
         (updates.get_updates_buf != null && typeof updates.get_updates_buf !== 'string')) {
       throw new Error('getupdates: 微信响应无效');
     }
-    return updates;
+    return {
+      msgs: Array.isArray(updates.msgs) ? updates.msgs.filter(isRecord) : undefined,
+      get_updates_buf: updates.get_updates_buf ?? undefined,
+      longpolling_timeout_ms: typeof updates.longpolling_timeout_ms === 'number' ? updates.longpolling_timeout_ms : undefined,
+    };
   }
 
+  /** @param {WeChatMessage} msg @param {string} text @param {AbortSignal} [signal] */
   async reply(msg, text, signal) {
-    if (!msg.from_user_id || !msg.context_token || msg.group_id || !text) throw new Error('缺少私聊回复所需字段');
+    if (typeof msg.from_user_id !== 'string' || !msg.from_user_id || typeof msg.context_token !== 'string' || !msg.context_token || msg.group_id || !text) {
+      throw new Error('缺少私聊回复所需字段');
+    }
     await call(this.#base, this.#token, 'sendmessage', {
       body: {
         base_info: protocol,
@@ -124,6 +154,7 @@ export class ILinkClient {
   }
 }
 
+/** @param {LoginOptions} options @returns {Promise<Account>} */
 export async function login({ display, verify, signal, fetchImpl = fetch }) {
   let base = defaultURL;
   const qr = await call(base, '', 'get_bot_qrcode', {
@@ -133,6 +164,7 @@ export async function login({ display, verify, signal, fetchImpl = fetch }) {
     throw new Error('微信未返回登录二维码');
   }
   await display(qr.qrcode_img_content);
+  /** @type {string | undefined} */
   let code;
   for (;;) {
     signal?.throwIfAborted();
@@ -142,7 +174,7 @@ export async function login({ display, verify, signal, fetchImpl = fetch }) {
         query: { qrcode: qr.qrcode, ...(code ? { verify_code: code } : {}) }, timeout: 35_000, signal, fetchImpl,
       });
     } catch (err) {
-      if (signal?.aborted || err.name !== 'TimeoutError') throw err;
+      if (signal?.aborted || !(err instanceof Error) || err.name !== 'TimeoutError') throw err;
     }
     if (status) {
       code = undefined;
@@ -170,12 +202,17 @@ export async function login({ display, verify, signal, fetchImpl = fetch }) {
   }
 }
 
+/** @param {WeChatMessage} msg */
 export function messageText(msg) {
   if (!Array.isArray(msg.item_list)) return '';
-  return msg.item_list.flatMap(item => item?.type === 1 && typeof item.text_item?.text === 'string' && item.text_item.text.trim()
-    ? [item.text_item.text] : []).join('\n').trim();
+  return msg.item_list.filter(isRecord).flatMap(item => {
+    if (item.type !== 1 || !isRecord(item.text_item)) return [];
+    const { text } = item.text_item;
+    return typeof text === 'string' && text.trim() ? [text] : [];
+  }).join('\n').trim();
 }
 
+/** @param {WeChatMessage} msg */
 export function messageKey(msg) {
   const id = msg.message_id;
   if (typeof id === 'string' && /^[0-9]{1,20}$/.test(id) && id !== '0' && BigInt(id) <= 18446744073709551615n) return `message:${id}`;

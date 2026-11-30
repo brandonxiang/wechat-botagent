@@ -1,5 +1,6 @@
 import qrcode from 'qrcode-terminal';
 
+/** @param {string} content */
 function asLoginLink(content) {
   // Preserve the server-issued link verbatim, including any encoded query parameters.
   if (!/^https:\/\//i.test(content) || /[\s\p{Cc}\p{Cf}\\]/u.test(content)) return undefined;
@@ -11,6 +12,10 @@ function asLoginLink(content) {
   }
 }
 
+/**
+ * @param {string} content
+ * @param {{ linkOnly?: boolean, print?: (line: string) => void, render?: (content: string, options: { small: boolean }, done: (image: string) => void) => void }} [options]
+ */
 export function showQR(content, { linkOnly = false, print = console.log, render = qrcode.generate.bind(qrcode) } = {}) {
   const link = asLoginLink(content);
   if (!linkOnly) {
