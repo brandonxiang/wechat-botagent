@@ -7,23 +7,29 @@ import { Bot } from './bot.js';
 import { ILinkClient, login, validateAccount } from './ilink.js';
 import { accountDir, configPath, loadIfPresent, lock, privateDir, save, validatePiConfig, validateState } from './local.js';
 import { Pi } from './pi.js';
+import { discoverProjects, loadProjects } from './projects.js';
 import { showQR } from './qr.js';
 import { errorMessage, hasErrorCode } from './validation.js';
 
 /** @import { Account } from './ilink.js' */
 /** @import { PiConfig } from './local.js' */
 
-const usage = `用法：pnpm start <命令> [选项]
+const usage = `用法：wechat-botagent [命令] [选项]
+  (无命令) 或 start [--qr-link]   首次扫码后自动启动；已有授权直接启动
   init [--qr-link] [--workspace PATH] [--model PROVIDER/MODEL] [--pi PATH]
-                                                              微信扫码登录；--qr-link 不渲染终端二维码
-  check-config                                                检查本地配置
-  run                                                         前台收发私聊
-配置：~/.wechat-botagent/config.json`;
+                                 单独扫码或重新授权，不启动 Bot
+  run                            只启动已授权的 Bot
+  check-config                   只检查本地配置
+  help                           显示帮助
+配置：~/.wechat-botagent/config.json
+--qr-link：只显示扫码链接，不渲染终端二维码`;
+
+const qrLinkOption = /** @type {const} */ ({ type: 'boolean' });
 
 /** @param {string} root @param {string[]} args @param {AbortSignal} signal */
 async function init(root, args, signal) {
   const { values } = parseArgs({ args, options: {
-    workspace: { type: 'string' }, model: { type: 'string' }, pi: { type: 'string' }, 'qr-link': { type: 'boolean' },
+    workspace: { type: 'string' }, model: { type: 'string' }, pi: { type: 'string' }, 'qr-link': qrLinkOption,
   } });
   const path = configPath(root);
   const cfg = await loadIfPresent(path) ?? {};
@@ -58,7 +64,8 @@ async function init(root, args, signal) {
   }
   signal.throwIfAborted();
   await save(path, cfg);
-  console.log(`微信扫码登录成功，凭据已保存至 ${path}。\n运行 pnpm start run 开始接收私聊。`);
+  console.log(`微信扫码登录成功，凭据已保存至 ${path}。`);
+  return cfg;
 }
 
 /** @param {string} root @param {Account} account @param {PiConfig} pi @param {AbortSignal} signal */
@@ -72,33 +79,45 @@ async function run(root, account, pi, signal) {
   const path = join(dir, 'state.json');
   const state = validateState(await loadIfPresent(path) ?? {});
   const agent = new Pi({ ...pi, sessionDir });
-  const bot = new Bot({ ownerID: account.owner_id, model: pi.model, transport, agent, save: value => save(path, value) });
+  const bot = new Bot({ ownerID: account.owner_id, model: pi.model, transport, agent,
+    projects: () => loadProjects(configPath(root)), save: value => save(path, value) });
   console.log('开始轮询微信私聊；可在微信发送 /status，按 Ctrl-C 停止。');
   await bot.run(state, signal);
 }
 
 /** @param {string[]} args @param {AbortController} controller */
 async function main(args, controller) {
-  const [command, ...rest] = args;
-  if (!command || ['help', '-h', '--help'].includes(command) || (command === 'init' && rest.length === 1 && ['-h', '--help'].includes(rest[0]))) {
+  const [first, ...rest] = args;
+  const help = ['help', '-h', '--help'];
+  const command = first == null || first.startsWith('-') ? 'start' : first;
+  const options = first?.startsWith('-') ? args : rest;
+  if (help.includes(first) || (options.length === 1 && help.includes(options[0]))) {
     console.log(usage);
     return;
   }
-  if (!['init', 'run', 'check-config'].includes(command)) throw new Error('未知命令；请运行 pnpm start help');
-  if (command !== 'init' && rest.length) throw new Error('此命令不接受额外参数');
+  if (!['start', 'init', 'run', 'check-config'].includes(command)) throw new Error('未知命令；请使用 --help 查看命令');
+  if (['run', 'check-config'].includes(command) && options.length) throw new Error('此命令不接受额外参数');
+  if (command === 'start') parseArgs({ args: options, options: { 'qr-link': qrLinkOption } });
   const root = join(homedir(), '.wechat-botagent');
   const { signal } = controller;
   const release = command === 'check-config' ? undefined : await lock(root, controller);
   try {
     signal.throwIfAborted();
-    if (command === 'init') return await init(root, rest, signal);
-    const cfg = await loadIfPresent(configPath(root));
-    if (!cfg) throw new Error('尚未配置微信账号，请先运行 init');
+    if (command === 'init') {
+      await init(root, options, signal);
+      console.log('再次运行 wechat-botagent 即可启动。');
+      return;
+    }
+    let cfg = await loadIfPresent(configPath(root));
+    if (!cfg && command === 'start') cfg = await init(root, options, signal);
+    if (!cfg) throw new Error('尚未配置微信账号，请直接运行 wechat-botagent 完成授权并启动');
     const { account } = cfg;
     validateAccount(account);
     const pi = await validatePiConfig(cfg);
-    if (command === 'check-config') console.log('本地配置检查通过（未连接微信或模型）。');
-    else await run(root, account, pi, signal);
+    if (command === 'check-config') {
+      await discoverProjects(configPath(root), cfg);
+      console.log('本地配置检查通过（未连接微信或模型）。');
+    } else await run(root, account, pi, signal);
   } finally {
     try {
       await release?.();

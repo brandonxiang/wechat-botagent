@@ -1,8 +1,16 @@
 {
   "name": "wechat-botagent",
   "version": "0.2.0",
-  "private": true,
   "description": "Bridge personal WeChat iLink private chats to a local Pi CLI",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/brandonxiang/wechat-botagent.git"
+  },
+  "files": ["src/"],
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public"
+  },
   "type": "module",
   "packageManager": "pnpm@10.31.0",
   "bin": {
